@@ -45,7 +45,12 @@ class SandboxesClient:
     def __init__(self, transport: Transport):
         self._http = transport
 
-    def create(self, request: SandboxCreateRequest) -> "SandboxHandle":
+    def create(
+        self,
+        request: SandboxCreateRequest,
+        *,
+        timeout: Optional[float] = None,
+    ) -> "SandboxHandle":
         return SandboxHandle(
             self,
             SandboxInfo.from_dict(
@@ -53,6 +58,7 @@ class SandboxesClient:
                     "POST",
                     SANDBOX + "/sandboxes",
                     json=request.to_dict(),
+                    timeout=timeout,
                 ),
             ),
         )
@@ -128,6 +134,7 @@ class SandboxHandle:
         self._client = client
         self._id = info.id
         self._template_id = info.template_id
+        self._state = info.state
         self._connection = info.connection
 
     @property
@@ -143,11 +150,16 @@ class SandboxHandle:
         return self._template_id
 
     @property
+    def state(self) -> Optional[str]:
+        return self._state
+
+    @property
     def connection(self) -> Optional[SandboxConnection]:
         return self._connection
 
     def get(self) -> SandboxInfo:
         info = self._client.get(self.id)
+        self._state = info.state
         self._connection = info.connection
         return info
 
@@ -155,7 +167,9 @@ class SandboxHandle:
         self,
         options: Optional[ConnectionOptions] = None,
     ) -> "SandboxHandle":
-        self._connection = self._client.connect(self.id, options).connection
+        info = self._client.connect(self.id, options)
+        self._state = info.state
+        self._connection = info.connection
         return self
 
     def pause(self) -> None:
@@ -182,6 +196,8 @@ class AsyncSandboxesClient:
     async def create(
         self,
         request: SandboxCreateRequest,
+        *,
+        timeout: Optional[float] = None,
     ) -> "AsyncSandboxHandle":
         return AsyncSandboxHandle(
             self,
@@ -190,6 +206,7 @@ class AsyncSandboxesClient:
                     "POST",
                     SANDBOX + "/sandboxes",
                     json=request.to_dict(),
+                    timeout=timeout,
                 ),
             ),
         )
@@ -263,6 +280,7 @@ class AsyncSandboxHandle:
         self._client = client
         self._id = info.id
         self._template_id = info.template_id
+        self._state = info.state
         self._connection = info.connection
 
     @property
@@ -278,11 +296,16 @@ class AsyncSandboxHandle:
         return self._template_id
 
     @property
+    def state(self) -> Optional[str]:
+        return self._state
+
+    @property
     def connection(self) -> Optional[SandboxConnection]:
         return self._connection
 
     async def get(self) -> SandboxInfo:
         info = await self._client.get(self.id)
+        self._state = info.state
         self._connection = info.connection
         return info
 
@@ -290,9 +313,9 @@ class AsyncSandboxHandle:
         self,
         options: Optional[ConnectionOptions] = None,
     ) -> "AsyncSandboxHandle":
-        self._connection = (
-            await self._client.connect(self.id, options)
-        ).connection
+        info = await self._client.connect(self.id, options)
+        self._state = info.state
+        self._connection = info.connection
         return self
 
     async def pause(self) -> None:

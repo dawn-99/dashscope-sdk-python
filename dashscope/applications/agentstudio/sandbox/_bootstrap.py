@@ -158,6 +158,9 @@ class _Route:
     headers: dict = field(repr=False)
     openclaw: bool
     bootstrap: object = field(repr=False)
+    # Media applications are initialized by the platform at instance
+    # creation; the proxy only probes their health path.
+    health_path: str = ""
 
 
 class _Bootstrap:
@@ -530,6 +533,31 @@ def _approve_pairing(bootstrap, request_id):
     )
 
 
+def _media_route(sandbox_id, connection, image) -> "_Route":
+    # Media instances are protected by FC port auth; the token is
+    # the only credential the proxy needs and no envd access is used.
+    if connection is None or not connection.domain:
+        raise OSError("Incomplete Sandbox connection information")
+    if not connection.traffic_access_token:
+        raise OSError("Protected Sandbox returned no traffic access token")
+    port = image.web_ui_port
+    host = str(port) + "-" + sandbox_id + "." + connection.domain
+    upstream = _endpoint("https://" + host)
+    if (
+        urlsplit(upstream).netloc != host
+        or urlsplit(upstream).hostname != host
+    ):
+        raise OSError("Invalid Sandbox Web endpoint")
+    return _Route(
+        upstream,
+        "",
+        {"e2b-traffic-access-token": connection.traffic_access_token},
+        False,
+        None,
+        image.health_path,
+    )
+
+
 def prepare(
     sandbox_id,
     connection,
@@ -542,6 +570,8 @@ def prepare(
 ):
     from .models import OfficialImage
 
+    if image.is_media:
+        return _media_route(sandbox_id, connection, image)
     if (
         connection is None
         or not connection.domain

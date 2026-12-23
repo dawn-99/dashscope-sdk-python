@@ -430,6 +430,8 @@ client.agents.update(
 
 ::: dashscope.applications.agentstudio.sandbox.models.TemplateInfo
 
+::: dashscope.applications.agentstudio.sandbox.models.TemplateModelInfo
+
 ::: dashscope.applications.agentstudio.sandbox.models.TemplateMount
 
 ::: dashscope.applications.agentstudio.sandbox.models.BuildStatus

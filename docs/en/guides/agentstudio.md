@@ -25,6 +25,11 @@ The mounted client borrows the parent’s HTTP pool. The dedicated AgentStudio e
   Call `agent = agents.launch(LaunchRequest(sandbox_id="sbx-..."))` and chat through `agent.default_session`. The platform infers the Harness from the sandbox template.
   **Releasing the Agent also releases the original sandbox.** To keep the sandbox running, avoid calling `agent.release()` or `agents.release(agent.id)`.
 - Native Web UI: `sandboxes.open_web_ui(image, WebUiOptions(...))` returns a `preview_url`. `preview.close()` releases only the resources it created; reused instances and templates are preserved.
+- Media applications: `OfficialImage.ARCREEL`, `TOONFLOW` and `COMFYUI` open their native page through the same `open_web_ui`, but they have no hosted Agent and cannot be used with `agents.launch`.
+  Create a template with `image=image`, `cpu_count` and `memory_mb`; pass only `model_config=ModelConfig(model_id="qwen4-max", api_key=...)` without `base_url` (the server owns the gateway) and without `auto_pause_time` / `max_running_timeout` (the platform owns the instance lifetime).
+  When several image versions exist for a type, select one with `from_image` holding the full `imageUrl`; `TemplateInfo.model.api_key_configured` tells whether a model Key is saved.
+  Opening an existing instance only needs `WebUiOptions(sandbox_id=...)`; passing only the image requires `cpu_count` and `memory_mb`, because supported sizes differ per environment.
+  A non-running instance is reported as an error and is never resumed or recreated. ArcReel keeps its own application login.
 
 | Next step | Example |
 | --- | --- |

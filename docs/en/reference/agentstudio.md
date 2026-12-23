@@ -418,6 +418,8 @@ Harness Agents and native Web UI previews.
 
 ::: dashscope.applications.agentstudio.sandbox.models.TemplateInfo
 
+::: dashscope.applications.agentstudio.sandbox.models.TemplateModelInfo
+
 ::: dashscope.applications.agentstudio.sandbox.models.TemplateMount
 
 ::: dashscope.applications.agentstudio.sandbox.models.BuildStatus

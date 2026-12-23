@@ -25,6 +25,11 @@ description: "创建托管智能体、运行会话、消费事件、管理沙箱
   调用 `agent = agents.launch(LaunchRequest(sandbox_id="sbx-..."))` 后即可用 `agent.default_session` 对话。平台根据沙箱模板识别 Harness。
   **释放 Agent 会同时释放原沙箱。** 如需保留实例，请勿调用 `agent.release()` 或 `agents.release(agent.id)`。
 - 原生 Web UI：`sandboxes.open_web_ui(image, WebUiOptions(...))` 返回 `preview_url`。`preview.close()` 只释放自己新建的资源，复用的实例和模板会保留。
+- 媒体应用：`OfficialImage.ARCREEL`、`TOONFLOW`、`COMFYUI` 同样用 `open_web_ui` 打开原生页面，但没有托管 Agent，不能用于 `agents.launch`。
+  按模板创建时传 `image=image`、`cpu_count`、`memory_mb`，可只传 `model_config=ModelConfig(model_id="qwen4-max", api_key=...)`，不要传 `base_url`（网关由服务端决定），也不要传 `auto_pause_time` / `max_running_timeout`（实例时长由平台管理）。
+  同一类型存在多个镜像版本时，用 `from_image` 指定完整的 `imageUrl`；`TemplateInfo.model.api_key_configured` 表示模板是否已配置模型 Key。
+  `open_web_ui` 打开已有实例只需 `WebUiOptions(sandbox_id=...)`；只传镜像枚举时必须同时传 `cpu_count` 和 `memory_mb`，SDK 不假定各环境支持的规格。
+  实例未运行时 SDK 直接报错，不会自动恢复或新建。ArcReel 保留应用自身的登录页。
 
 | 下一步 | 示例 |
 | --- | --- |

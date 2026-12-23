@@ -70,7 +70,10 @@ def _response(request, routes):
     )
 
 
-@pytest.mark.parametrize("image", list(OfficialImage))
+@pytest.mark.parametrize(
+    "image",
+    [image for image in OfficialImage if not image.is_media],
+)
 def test_official_template_resolves_current_catalogue(image):
     requests = []
     selected_url = "https://registry.test/" + image.value + ":catalogue-head"
@@ -107,9 +110,58 @@ def test_official_template_resolves_current_catalogue(image):
     assert body["fromImage"] == selected_url
     if image.supports_agent:
         assert body["imageType"] == "MANAGED"
-        assert body["harnessType"] == (
-            "dsh" if image is OfficialImage.DEEPSEEK_HARNESS else "openclaw"
+        assert body["harnessType"] == image.harness_type
+
+
+@pytest.mark.parametrize(
+    "image",
+    [OfficialImage.ARCREEL, OfficialImage.TOONFLOW, OfficialImage.COMFYUI],
+)
+def test_media_template_skips_catalogue_and_submits_harness_type(image):
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        assert request.method == "POST"
+        assert request.url.path == PREFIX + "/sandbox/v3/templates"
+        return httpx.Response(
+            202,
+            json={
+                "templateID": "tpl-media",
+                "buildID": "build-media",
+                "imageType": "MANAGED",
+                "harnessType": image.value,
+                "modelConfig": {"modelName": "qwen4-max", "apiKeyConfigured": True},
+            },
         )
+
+    with _client(handle) as client:
+        result = client.agentstudio.sandbox.templates.create(
+            TemplateCreateRequest(
+                name="media",
+                image=image,
+                cpu_count=2,
+                memory_mb=4096,
+                model_config=ModelConfig(
+                    model_id="qwen4-max",
+                    api_key="model-key",
+                ),
+            ),
+        )
+    assert [request.method for request in requests] == ["POST"]
+    body = json.loads(requests[0].content)
+    assert body["imageType"] == "MANAGED"
+    assert body["harnessType"] == image.value
+    assert body["modelConfig"] == {
+        "modelName": "qwen4-max",
+        "apiKey": "model-key",
+    }
+    assert "fromImage" not in body
+    assert "imageName" not in body
+    assert "agentInfraConfig" not in body
+    assert result.harness_type == image.value
+    assert result.model.api_key_configured is True
+    assert result.model.model_name == "qwen4-max"
 
 
 def test_instance_connection_uses_timeout_and_explicit_release():

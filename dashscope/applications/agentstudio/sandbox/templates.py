@@ -9,7 +9,6 @@ from typing import List
 from .exceptions import SandboxAPIError, SandboxWaitTimeoutError
 from .models import (
     BuildStatus,
-    OfficialImage,
     TemplateCreateRequest,
     TemplateInfo,
     TemplateUpdateRequest,
@@ -37,6 +36,12 @@ def _creation_fields(request: TemplateCreateRequest, resolved) -> dict:
     fields = request.to_dict()
     if request.image is None:
         return fields
+    if request.image.is_media:
+        # Media images are selected server-side by harnessType; the
+        # legacy catalog lookup only knows the five original images.
+        fields["harnessType"] = request.image.harness_type
+        fields["imageType"] = "MANAGED"
+        return fields
     image_name = request.image.image_name
     exact_url = request.from_image
     # Only accept an exact, internally consistent image resolution.
@@ -53,15 +58,28 @@ def _creation_fields(request: TemplateCreateRequest, resolved) -> dict:
             code="INVALID_RESPONSE",
         )
     if request.image.supports_agent:
-        fields["harnessType"] = (
-            "dsh"
-            if request.image is OfficialImage.DEEPSEEK_HARNESS
-            else "openclaw"
-        )
+        fields["harnessType"] = request.image.harness_type
         fields["imageType"] = "MANAGED"
     fields["fromImage"] = resolved["imageUrl"]
     fields.setdefault("imageName", image_name)
     return fields
+
+
+def _resolve_image(http, request: TemplateCreateRequest):
+    if request.image is None or request.image.is_media:
+        return None
+    # Resolve the official catalog first to avoid creating the
+    # wrong template under multiple versions or a broken catalog.
+    params = (
+        {"imageUrl": request.from_image}
+        if request.from_image is not None
+        else None
+    )
+    return http.request(
+        "GET",
+        SANDBOX + "/images/" + request.image.image_name,
+        params=params,
+    )
 
 
 def _check_build(status: BuildStatus) -> bool:
@@ -80,20 +98,7 @@ class TemplatesClient:
         self._http = transport
 
     def create(self, request: TemplateCreateRequest) -> TemplateInfo:
-        resolved = None
-        if request.image is not None:
-            # Resolve the official catalog first to avoid creating the
-            # wrong template under multiple versions or a broken catalog.
-            params = (
-                {"imageUrl": request.from_image}
-                if request.from_image is not None
-                else None
-            )
-            resolved = self._http.request(
-                "GET",
-                SANDBOX + "/images/" + request.image.image_name,
-                params=params,
-            )
+        resolved = _resolve_image(self._http, request)
         return TemplateInfo.from_dict(
             self._http.request(
                 "POST",
@@ -194,18 +199,19 @@ class AsyncTemplatesClient:
         self._http = transport
 
     async def create(self, request: TemplateCreateRequest) -> TemplateInfo:
-        resolved = None
-        if request.image is not None:
-            params = (
-                {"imageUrl": request.from_image}
-                if request.from_image is not None
-                else None
-            )
-            resolved = await self._http.request(
+        resolved = (
+            None
+            if request.image is None or request.image.is_media
+            else await self._http.request(
                 "GET",
                 SANDBOX + "/images/" + request.image.image_name,
-                params=params,
+                params=(
+                    {"imageUrl": request.from_image}
+                    if request.from_image is not None
+                    else None
+                ),
             )
+        )
         return TemplateInfo.from_dict(
             await self._http.request(
                 "POST",

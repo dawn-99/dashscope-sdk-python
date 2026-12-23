@@ -27,12 +27,18 @@ class WebUiOptions:
 
     Model settings apply only to a new Sandbox and never inherit the platform
     API key. ``auto_pair_openclaw`` defaults to True and approves this preview
-    browser's first validated operator pairing request.
+    browser's first validated operator pairing request. ``cpu_count`` and
+    ``memory_mb`` size the temporary template of a media image
+    (ArcReel, Toonflow, ComfyUI) when no ``ready_template_id`` is given; the
+    SDK does not assume a default spec because supported sizes differ per
+    environment.
     """
 
     sandbox_id: str = None
     ready_template_id: str = None
     image_url: str = None
+    cpu_count: int = None
+    memory_mb: int = None
     model_base_url: str = None
     model_id: str = None
     model_api_key: str = field(default=None, repr=False)
@@ -45,10 +51,7 @@ class WebUiOptions:
 def _validate(image, options):
     from .models import OfficialImage
 
-    if not isinstance(image, OfficialImage) or image not in (
-        OfficialImage.DEEPSEEK_HARNESS,
-        OfficialImage.OPENCLAW,
-    ):
+    if not isinstance(image, OfficialImage) or not image.supports_web_ui:
         raise ValueError("image does not support a native Web UI preview")
     if not isinstance(options, WebUiOptions):
         raise TypeError("options must be WebUiOptions")
@@ -69,10 +72,24 @@ def _validate(image, options):
     validated = replace(options, **values)
     if type(validated.auto_pair_openclaw) is not bool:
         raise ValueError("auto_pair_openclaw must be a boolean")
+    for name in ("cpu_count", "memory_mb"):
+        value = getattr(validated, name)
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, int) or value <= 0
+        ):
+            raise ValueError(name + " must be a positive integer")
+    if (validated.cpu_count is None) != (validated.memory_mb is None):
+        raise ValueError("cpu_count and memory_mb must be provided together")
     if validated.image_url and (
         validated.sandbox_id or validated.ready_template_id
     ):
         raise ValueError("image_url can only be used when creating a template")
+    if validated.cpu_count and (
+        validated.sandbox_id or validated.ready_template_id
+    ):
+        raise ValueError(
+            "cpu_count and memory_mb can only be used when creating a template",
+        )
     if validated.sandbox_id:
         resource_id(validated.sandbox_id)
     if validated.ready_template_id:
@@ -102,7 +119,13 @@ def _validate(image, options):
         raise ValueError(
             "model_id must be a model identifier of at most 128 characters",
         )
-    if not validated.model_base_url and any(model_settings[1:]):
+    if image.is_media:
+        # The server fixes the media model gateway per environment.
+        if validated.model_base_url:
+            raise ValueError(
+                "media images use the platform model gateway; omit model_base_url",
+            )
+    elif not validated.model_base_url and any(model_settings[1:]):
         raise ValueError("model_base_url is required when configuring a model")
     if validated.model_base_url:
         try:
@@ -199,6 +222,8 @@ class _Resources:
             "sandboxHeaders": route.headers,
             "openClaw": route.openclaw,
             "autoPairOpenClaw": auto_pair,
+            "media": bool(route.health_path),
+            "healthPath": route.health_path,
         }
         # Connection credentials travel only via stdin;
         # the temp file holds only the proxy source.
@@ -355,7 +380,11 @@ def _create_template(resources, transport, image, options):
     from .models import ModelConfig, TemplateCreateRequest
     from .agents import AgentsClient
 
-    compute = AgentsClient(transport).template_config().default_compute
+    if image.is_media:
+        compute = {"cpu_count": options.cpu_count, "memory_mb": options.memory_mb}
+    else:
+        compute = AgentsClient(transport).template_config().default_compute
+        compute = {"cpu_count": compute.cpu, "memory_mb": compute.memory_mib}
     # Template and instance share one model config so
     # console details match the actual runtime.
     model = (
@@ -364,16 +393,21 @@ def _create_template(resources, transport, image, options):
             model_id=options.model_id,
             api_key=options.model_api_key,
         )
-        if options.model_base_url
+        if any(
+            (
+                options.model_base_url,
+                options.model_id,
+                options.model_api_key,
+            )
+        )
         else None
     )
     request = TemplateCreateRequest(
         name=image.value + "-web-preview-" + uuid.uuid4().hex[:8],
         image=image,
         from_image=options.image_url,
-        cpu_count=compute.cpu,
-        memory_mb=compute.memory_mib,
         model_config=model,
+        **compute,
     )
     template = resources.templates.create(request)
     resources.owned_template = template.id
@@ -403,26 +437,53 @@ def open_web_ui(sandboxes, transport, image, options=None):
         template_id = options.ready_template_id
         sandbox_id = options.sandbox_id
         fresh = sandbox_id is None
+        media = image.is_media
         if fresh:
             if template_id is None:
+                if media and options.cpu_count is None:
+                    raise ValueError(
+                        "cpu_count and memory_mb are required to create a "
+                        "temporary media template; otherwise pass ready_template_id",
+                    )
                 template_id = _create_template(
                     resources,
                     transport,
                     image,
                     options,
                 )
+            create_request = {"timeout": 3600} if not media else {}
+            # Media instances are initialized during creation (up to
+            # startupTimeoutSeconds + FC overhead); widen this one call.
             resources.sandbox = sandboxes.create(
                 SandboxCreateRequest(
                     template_id=template_id,
                     secure=True,
-                    timeout=3600,
                     metadata={"purpose": image.value + "-native-web-preview"},
+                    **create_request,
+                ),
+                **(
+                    {"timeout": max(transport.timeout, 300)}
+                    if media
+                    else {}
                 ),
             )
             sandbox_id = resources.sandbox.id
         connected = sandboxes.connect(sandbox_id)
         if not fresh and template_id and template_id != connected.template_id:
             raise ValueError("Sandbox does not belong to ready_template_id")
+        if media:
+            # The platform never resumes a paused instance here; report
+            # instead of returning a link that cannot open.
+            if connected.state != "running":
+                raise ValueError(
+                    "Sandbox is not running; check its state before opening "
+                    "the Web UI",
+                )
+            if not connected.connection.traffic_access_token:
+                raise SandboxAPIError(
+                    "Protected Sandbox returned no traffic access token",
+                    code="WEB_UI_UNAVAILABLE",
+                )
         route = _bootstrap.prepare(
             connected.id,
             connected.connection,

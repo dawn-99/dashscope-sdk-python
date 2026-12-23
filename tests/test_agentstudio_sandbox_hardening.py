@@ -1514,6 +1514,7 @@ def _preview_route(openclaw=False):
         headers={},
         openclaw=openclaw,
         bootstrap=None,
+        health_path="",
     )
 
 
@@ -2017,8 +2018,14 @@ def test_model_config_trims_and_defaults():
     assert "secret" not in repr(
         ModelConfig(base_url="https://m.test", api_key="secret"),
     )
-    with pytest.raises(ValueError):
-        ModelConfig(model_id="qwen")
+    # A bare model name is valid for media templates; the agent
+    # protocol still requires the gateway URL.
+    assert ModelConfig(model_id="qwen").model_id == "qwen"
+    with pytest.raises(ValueError, match="base_url is required"):
+        LaunchRequest(
+            image=OfficialImage.DEEPSEEK_HARNESS,
+            model_config=ModelConfig(model_id="qwen"),
+        )
 
 
 def test_launch_request_selection_rules():
@@ -2497,3 +2504,477 @@ async def test_async_open_web_ui_rejects_closed_client():
                 client._transport,
                 OfficialImage.OPENCLAW,
             )
+
+
+# --- Media Harness Web UI (ArcReel / Toonflow / ComfyUI) ---------------------
+
+
+def test_official_image_media_capabilities():
+    for image, port, health in (
+        (OfficialImage.ARCREEL, 1241, "/health"),
+        (OfficialImage.TOONFLOW, 3000, "/"),
+        (OfficialImage.COMFYUI, 8188, "/system_stats"),
+    ):
+        assert image.is_media
+        assert image.supports_web_ui
+        assert not image.supports_agent
+        assert image.harness_type == image.value
+        assert image.web_ui_port == port
+        assert image.health_path == health
+        # Media images have no hosted Agent.
+        with pytest.raises(ValueError, match="no Harness Agent"):
+            LaunchRequest(image=image)
+    assert OfficialImage.DEEPSEEK_HARNESS.harness_type == "dsh"
+    assert OfficialImage.OPENCLAW.harness_type == "openclaw"
+    assert OfficialImage.DEEPSEEK_HARNESS.supports_web_ui
+    assert not OfficialImage.DEEPSEEK_HARNESS.is_media
+    assert OfficialImage.DEEPSEEK_HARNESS.web_ui_port is None
+    assert OfficialImage.DEEPSEEK_HARNESS.health_path is None
+    for image in (
+        OfficialImage.CODE_INTERPRETER,
+        OfficialImage.BROWSER,
+        OfficialImage.ALL_IN_ONE,
+    ):
+        assert not image.supports_web_ui
+        assert not image.supports_agent
+        assert image.harness_type is None
+
+
+def test_template_create_media_wire_fields_and_rules():
+    request = TemplateCreateRequest(
+        name="arcreel-demo",
+        image=OfficialImage.ARCREEL,
+        cpu_count=2,
+        memory_mb=4096,
+        model_config=ModelConfig(model_id="qwen4-max", api_key="model-key"),
+    )
+    data = request.to_dict()
+    # imageType/harnessType are added by TemplatesClient for media images.
+    assert "harnessType" not in data
+    assert data["modelConfig"] == {
+        "modelName": "qwen4-max",
+        "apiKey": "model-key",
+    }
+    for field in (
+        "image",
+        "fromImage",
+        "imageName",
+        "baseUrl",
+        "autoPauseTime",
+        "maxRunningTimeout",
+        "agentInfraConfig",
+    ):
+        assert field not in data
+    page_only = TemplateCreateRequest(
+        name="t",
+        image=OfficialImage.COMFYUI,
+        cpu_count=2,
+        memory_mb=4096,
+    )
+    assert "modelConfig" not in page_only.to_dict()
+    name_only = TemplateCreateRequest(
+        name="t",
+        image=OfficialImage.TOONFLOW,
+        cpu_count=2,
+        memory_mb=4096,
+        model_config=ModelConfig(model_id="qwen4-max"),
+    )
+    assert name_only.to_dict()["modelConfig"] == {"modelName": "qwen4-max"}
+    key_only = TemplateCreateRequest(
+        name="t",
+        harness_type="comfyui",
+        cpu_count=2,
+        memory_mb=4096,
+        model_config=ModelConfig(api_key="k"),
+    )
+    assert key_only.to_dict()["modelConfig"] == {"apiKey": "k"}
+    versioned = TemplateCreateRequest(
+        name="t",
+        image=OfficialImage.COMFYUI,
+        from_image="https://registry.test/runtime-v2/comfyui:v0.1.5",
+        cpu_count=2,
+        memory_mb=4096,
+    )
+    assert (
+        versioned.to_dict()["fromImage"]
+        == "https://registry.test/runtime-v2/comfyui:v0.1.5"
+    )
+    with pytest.raises(ValueError, match="omit base_url"):
+        TemplateCreateRequest(
+            name="t",
+            image=OfficialImage.ARCREEL,
+            cpu_count=2,
+            memory_mb=4096,
+            model_config=ModelConfig(base_url="https://m.test", api_key="k"),
+        )
+    with pytest.raises(ValueError, match="omit auto_pause_time"):
+        TemplateCreateRequest(
+            name="t",
+            image=OfficialImage.ARCREEL,
+            cpu_count=2,
+            memory_mb=4096,
+            auto_pause_time=3600,
+        )
+    with pytest.raises(ValueError, match="omit auto_pause_time"):
+        TemplateCreateRequest(
+            name="t",
+            harness_type="toonflow",
+            cpu_count=2,
+            memory_mb=4096,
+            max_running_timeout=3600,
+        )
+    with pytest.raises(ValueError, match="must match"):
+        TemplateCreateRequest(
+            name="t",
+            image=OfficialImage.ARCREEL,
+            harness_type="comfyui",
+            cpu_count=2,
+            memory_mb=4096,
+        )
+    # Harness Agent templates still require the model gateway URL.
+    with pytest.raises(ValueError, match="base_url is required"):
+        TemplateCreateRequest(
+            name="t",
+            image=OfficialImage.DEEPSEEK_HARNESS,
+            cpu_count=2,
+            memory_mb=4096,
+            model_config=ModelConfig(model_id="qwen"),
+        )
+    with pytest.raises(ValueError, match="base_url is required"):
+        TemplateCreateRequest(
+            name="t",
+            cpu_count=2,
+            memory_mb=4096,
+            model_config=ModelConfig(api_key="k"),
+        )
+
+
+def test_template_update_media_model_rules():
+    update = TemplateUpdateRequest(
+        harness_type="comfyui",
+        model_config=ModelConfig(api_key="model-key"),
+    )
+    assert update.to_dict() == {
+        "harnessType": "comfyui",
+        "modelConfig": {"apiKey": "model-key"},
+    }
+    with pytest.raises(ValueError, match="omit base_url"):
+        TemplateUpdateRequest(
+            harness_type="toonflow",
+            model_config=ModelConfig(base_url="https://m.test", api_key="k"),
+        )
+    with pytest.raises(ValueError, match="omit auto_pause_time"):
+        TemplateUpdateRequest(harness_type="arcreel", max_running_timeout=3600)
+    with pytest.raises(ValueError, match="base_url is required"):
+        TemplateUpdateRequest(
+            harness_type="dsh",
+            model_config=ModelConfig(model_id="qwen"),
+        )
+    # Without harness_type the server keeps the template's type.
+    assert "modelConfig" not in TemplateUpdateRequest(
+        model_config=ModelConfig(),
+    ).to_dict()
+
+
+def _media_route(image):
+    port = image.web_ui_port
+    return SimpleNamespace(
+        upstream="https://%d-sbx-unit.sbx.test/" % port,
+        login_token="",
+        headers={"e2b-traffic-access-token": "traffic-tok"},
+        openclaw=False,
+        bootstrap=None,
+        health_path=image.health_path,
+    )
+
+
+class _CapturedStdin(io.BytesIO):
+    def close(self):
+        pass
+
+
+class _FakeProxy:
+    argv = None
+
+    def __init__(self, argv, **kwargs):
+        type(self).argv = argv
+        self.stdin = _CapturedStdin()
+        self.stdout = io.BytesIO(b"http://127.0.0.1:4321/__preview/u\n")
+        self.pid = 1
+
+    def poll(self):
+        return 0
+
+    def kill(self):
+        return None
+
+    def wait(self, timeout=None):
+        return 0
+
+
+def test_media_prepare_route_skips_envd_and_uses_port_token():
+    connection = SandboxConnection(
+        domain="sbx.test",
+        trafficAccessToken="traffic-tok",
+    )
+    for image, port, health in (
+        (OfficialImage.ARCREEL, 1241, "/health"),
+        (OfficialImage.TOONFLOW, 3000, "/"),
+        (OfficialImage.COMFYUI, 8188, "/system_stats"),
+    ):
+        route = _bootstrap.prepare("sbx-unit", connection, image, True)
+        assert route.upstream == "https://%d-sbx-unit.sbx.test/" % port
+        assert route.login_token == ""
+        assert route.headers == {"e2b-traffic-access-token": "traffic-tok"}
+        assert route.openclaw is False
+        assert route.bootstrap is None
+        assert route.health_path == health
+        assert "traffic-tok" not in repr(route)
+    with pytest.raises(OSError, match="no traffic access token"):
+        _bootstrap.prepare(
+            "sbx-unit",
+            SandboxConnection(domain="sbx.test"),
+            OfficialImage.COMFYUI,
+            True,
+        )
+    with pytest.raises(OSError, match="Incomplete"):
+        _bootstrap.prepare("sbx-unit", None, OfficialImage.COMFYUI, True)
+
+
+def test_media_proxy_settings_carry_health_path(monkeypatch):
+    proxy = _FakeProxy
+    monkeypatch.setattr(web_ui_module.subprocess, "Popen", proxy)
+    resources = web_ui_module._Resources(Mock(), Mock())
+    resources.start_proxy(_media_route(OfficialImage.COMFYUI), False)
+    try:
+        settings = json.loads(resources.proxy.stdin.getvalue())
+        assert settings["media"] is True
+        assert settings["healthPath"] == "/system_stats"
+        assert settings["openClaw"] is False
+        assert settings["loginToken"] == ""
+        assert settings["sandboxHeaders"] == {
+            "e2b-traffic-access-token": "traffic-tok",
+        }
+    finally:
+        resources.close()
+    harness = web_ui_module._Resources(Mock(), Mock())
+    harness.start_proxy(_preview_route(), False)
+    try:
+        settings = json.loads(harness.proxy.stdin.getvalue())
+        assert settings["media"] is False
+        assert settings["healthPath"] == ""
+    finally:
+        harness.close()
+
+
+def test_open_web_ui_media_reuses_running_sandbox_without_agent_setup(monkeypatch):
+    seen = {}
+
+    def start_proxy(self, route, auto_pair):
+        seen["route"] = route
+        seen["auto_pair"] = auto_pair
+        return "http://127.0.0.1:4321/__preview/unit"
+
+    _patch_preview(monkeypatch, _media_route(OfficialImage.ARCREEL), start_proxy)
+    calls = []
+    routes = {("POST", "/sandbox/sandboxes/sbx-unit/connect"): CONNECTED}
+    with _sandbox(_router(routes, calls)) as client:
+        create = Mock(wraps=client.templates.create)
+        monkeypatch.setattr(client.templates, "create", create)
+        preview = client.sandboxes.open_web_ui(
+            OfficialImage.ARCREEL,
+            WebUiOptions(sandbox_id="sbx-unit"),
+        )
+        assert preview.sandbox_id == "sbx-unit"
+        assert preview.template_id == "tpl-unit"
+        assert seen["route"].health_path == "/health"
+        assert seen["auto_pair"] is False
+        create.assert_not_called()
+        preview.close()
+    assert calls == [("POST", "/sandbox/sandboxes/sbx-unit/connect")]
+
+
+def test_open_web_ui_media_rejects_paused_or_tokenless_sandbox(monkeypatch):
+    _patch_preview(
+        monkeypatch,
+        _media_route(OfficialImage.COMFYUI),
+        lambda self, route, auto_pair: "http://127.0.0.1:4321/__preview/u",
+    )
+    paused = dict(CONNECTED, state="paused")
+    connect = ("POST", "/sandbox/sandboxes/sbx-unit/connect")
+    with _sandbox(_router({connect: paused})) as client:
+        with pytest.raises(ValueError, match="not running"):
+            client.sandboxes.open_web_ui(
+                OfficialImage.COMFYUI,
+                WebUiOptions(sandbox_id="sbx-unit"),
+            )
+    tokenless = {k: v for k, v in CONNECTED.items() if k != "trafficAccessToken"}
+    with _sandbox(_router({connect: tokenless})) as client:
+        with pytest.raises(SandboxAPIError, match="traffic access token"):
+            client.sandboxes.open_web_ui(
+                OfficialImage.COMFYUI,
+                WebUiOptions(sandbox_id="sbx-unit"),
+            )
+
+
+@pytest.mark.parametrize(
+    "image",
+    [OfficialImage.ARCREEL, OfficialImage.TOONFLOW, OfficialImage.COMFYUI],
+)
+def test_open_web_ui_media_ready_template_creates_instance_without_timeout(
+    monkeypatch,
+    image,
+):
+    seen = {}
+
+    def start_proxy(self, route, auto_pair):
+        seen["route"] = route
+        return "http://127.0.0.1:4321/__preview/unit"
+
+    _patch_preview(monkeypatch, _media_route(image), start_proxy)
+    calls = []
+    routes = {
+        ("POST", "/sandbox/sandboxes"): INSTANCE,
+        ("POST", "/sandbox/sandboxes/sbx-unit/connect"): dict(
+            CONNECTED,
+            templateID="tpl-ready",
+        ),
+        ("DELETE", "/sandbox/sandboxes/sbx-unit"): None,
+    }
+    with _sandbox(_router(routes, calls)) as client:
+        create = Mock(wraps=client.sandboxes.create)
+        monkeypatch.setattr(client.sandboxes, "create", create)
+        preview = client.sandboxes.open_web_ui(
+            image,
+            WebUiOptions(ready_template_id="tpl-ready"),
+        )
+        assert preview.template_id == "tpl-ready"
+        assert seen["route"].health_path == image.health_path
+        assert seen["route"].upstream == (
+            "https://%d-sbx-unit.sbx.test/" % image.web_ui_port
+        )
+        request = create.call_args.args[0]
+        assert request.timeout is None
+        assert request.secure is True
+        # Media initialization runs during creation; widen only this call.
+        assert create.call_args.kwargs["timeout"] == 300
+        preview.close()
+    assert ("DELETE", "/sandbox/sandboxes/sbx-unit") in calls
+    assert not any("templates" in call[1] for call in calls)
+
+
+def test_open_web_ui_media_enum_only_creates_temp_template_with_given_spec(
+    monkeypatch,
+):
+    bodies = {}
+
+    def start_proxy(self, route, auto_pair):
+        return "http://127.0.0.1:4321/__preview/unit"
+
+    _patch_preview(monkeypatch, _media_route(OfficialImage.TOONFLOW), start_proxy)
+    calls = []
+
+    def handle(request):
+        key = (request.method, request.url.path.removeprefix(PREFIX))
+        calls.append(key)
+        if key == ("POST", "/sandbox/v3/templates"):
+            bodies["template"] = json.loads(request.content)
+            return httpx.Response(
+                202,
+                json={"templateID": "tpl-temp", "buildID": "build-temp"},
+            )
+        routes = {
+            ("GET", "/sandbox/templates/tpl-temp/builds/build-temp/status"): {
+                "status": "READY",
+            },
+            ("POST", "/sandbox/sandboxes"): INSTANCE,
+            ("POST", "/sandbox/sandboxes/sbx-unit/connect"): dict(
+                CONNECTED,
+                templateID="tpl-temp",
+            ),
+            ("DELETE", "/sandbox/sandboxes/sbx-unit"): None,
+            ("DELETE", "/sandbox/templates/tpl-temp"): None,
+        }
+        assert key in routes, key
+        value = routes[key]
+        return (
+            httpx.Response(204)
+            if value is None
+            else httpx.Response(200, json=value)
+        )
+
+    with _sandbox(handle) as client:
+        preview = client.sandboxes.open_web_ui(
+            OfficialImage.TOONFLOW,
+            WebUiOptions(
+                cpu_count=4,
+                memory_mb=8192,
+                model_id="qwen4-max",
+                model_api_key="model-key",
+            ),
+        )
+        assert preview.template_id == "tpl-temp"
+        preview.close()
+    body = bodies["template"]
+    assert body["imageType"] == "MANAGED"
+    assert body["harnessType"] == "toonflow"
+    assert body["cpuCount"] == 4
+    assert body["memoryMB"] == 8192
+    assert body["modelConfig"] == {
+        "modelName": "qwen4-max",
+        "apiKey": "model-key",
+    }
+    assert "fromImage" not in body
+    assert "autoPauseTime" not in body
+    assert "maxRunningTimeout" not in body
+    assert ("DELETE", "/sandbox/sandboxes/sbx-unit") in calls
+    assert ("DELETE", "/sandbox/templates/tpl-temp") in calls
+    # No hosted Agent spec lookup for media templates.
+    assert ("GET", "/agent-runtime/template-config") not in calls
+    assert not any("images" in call[1] for call in calls)
+
+
+def test_open_web_ui_media_enum_only_requires_spec(monkeypatch):
+    _patch_preview(monkeypatch, _media_route(OfficialImage.COMFYUI), None)
+    with _sandbox(_router({})) as client:
+        with pytest.raises(ValueError, match="cpu_count and memory_mb"):
+            client.sandboxes.open_web_ui(OfficialImage.COMFYUI)
+
+
+def test_web_ui_media_option_rules():
+    with pytest.raises(ValueError, match="does not support"):
+        web_ui_module._validate(OfficialImage.BROWSER, WebUiOptions())
+    for options in (
+        WebUiOptions(cpu_count=2),
+        WebUiOptions(memory_mb=4096),
+        WebUiOptions(cpu_count=0, memory_mb=4096),
+        WebUiOptions(cpu_count=True, memory_mb=4096),
+    ):
+        with pytest.raises(ValueError):
+            web_ui_module._validate(
+                OfficialImage.COMFYUI,
+                options,
+            )
+    for options in (
+        WebUiOptions(sandbox_id="sbx-unit", cpu_count=2, memory_mb=4096),
+        WebUiOptions(ready_template_id="tpl-unit", cpu_count=2, memory_mb=4096),
+    ):
+        with pytest.raises(ValueError, match="only be used when creating a template"):
+            web_ui_module._validate(OfficialImage.COMFYUI, options)
+    with pytest.raises(ValueError, match="omit model_base_url"):
+        web_ui_module._validate(
+            OfficialImage.COMFYUI,
+            WebUiOptions(cpu_count=2, memory_mb=4096, model_base_url="https://m.test"),
+        )
+    validated = web_ui_module._validate(
+        OfficialImage.ARCREEL,
+        WebUiOptions(cpu_count=2, memory_mb=4096, model_id=" qwen4-max "),
+    )
+    assert validated.model_id == "qwen4-max"
+    assert validated.model_base_url is None
+    # Harness Agent images still need the gateway URL for model settings.
+    with pytest.raises(ValueError, match="model_base_url is required"):
+        web_ui_module._validate(
+            OfficialImage.DEEPSEEK_HARNESS,
+            WebUiOptions(model_id="qwen"),
+        )

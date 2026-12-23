@@ -73,20 +73,68 @@ class Input(Record):
     )
 
 
+HarnessType = Literal[
+    "dsh",
+    "openclaw",
+    "codex",
+    "hermes",
+    "arcreel",
+    "toonflow",
+    "comfyui",
+]
+MEDIA_HARNESS_TYPES = ("arcreel", "toonflow", "comfyui")
+_MEDIA_WEB_UI = {
+    "arcreel": (1241, "/health"),
+    "toonflow": (3000, "/"),
+    "comfyui": (8188, "/system_stats"),
+}
+
+
 class OfficialImage(str, Enum):
     CODE_INTERPRETER = "code-interpreter-v1"
     BROWSER = "browser"
     ALL_IN_ONE = "all-in-one"
     DEEPSEEK_HARNESS = "deepseek-harness"
     OPENCLAW = "openclaw"
+    ARCREEL = "arcreel"
+    TOONFLOW = "toonflow"
+    COMFYUI = "comfyui"
 
     @property
     def image_name(self) -> str:
         return self.value
 
     @property
+    def is_media(self) -> bool:
+        return self.value in _MEDIA_WEB_UI
+
+    @property
+    def harness_type(self) -> Optional[str]:
+        if self is self.DEEPSEEK_HARNESS:
+            return "dsh"
+        return self.value if self.supports_web_ui else None
+
+    @property
     def supports_agent(self) -> bool:
         return self in (self.DEEPSEEK_HARNESS, self.OPENCLAW)
+
+    @property
+    def supports_web_ui(self) -> bool:
+        return self.supports_agent or self.is_media
+
+    @property
+    def web_ui_port(self) -> Optional[int]:
+        return _MEDIA_WEB_UI[self.value][0] if self.is_media else None
+
+    @property
+    def health_path(self) -> Optional[str]:
+        return _MEDIA_WEB_UI[self.value][1] if self.is_media else None
+
+
+def _media_model_allowed(image, harness_type) -> bool:
+    return (image is not None and image.is_media) or (
+        harness_type in MEDIA_HARNESS_TYPES
+    )
 
 
 class ModelConfig(Input):
@@ -103,8 +151,6 @@ class ModelConfig(Input):
 
     @model_validator(mode="after")
     def validate_model(self):
-        if not self.base_url and (self.model_id or self.api_key):
-            raise ValueError("base_url is required when configuring a model")
         if self.base_url:
             object.__setattr__(
                 self,
@@ -117,6 +163,9 @@ class ModelConfig(Input):
                 self.model_id or "qwen3.7-plus",
             )
         return self
+
+    def has_settings(self) -> bool:
+        return bool(self.base_url or self.model_id or self.api_key)
 
 
 class Compute(Record):
@@ -157,6 +206,8 @@ class LaunchRequest(Input):
         image = self.image
         if image is not None and not image.supports_agent:
             raise ValueError("This official image has no Harness Agent")
+        if self.model is not None and not self.model.base_url:
+            raise ValueError("base_url is required when configuring a model")
         if self.sandbox_id:
             # The platform derives the Harness type from the sandbox's template.
             if any(
@@ -228,9 +279,7 @@ class TemplateCreateRequest(Input):
     image: Optional[OfficialImage] = Field(default=None, exclude=True)
     from_image: Optional[str] = Field(default=None, alias="fromImage")
     image_name: Optional[str] = Field(default=None, alias="imageName")
-    harness_type: Optional[
-        Literal["dsh", "openclaw", "codex", "hermes"]
-    ] = Field(
+    harness_type: Optional[HarnessType] = Field(
         default=None,
         alias="harnessType",
     )
@@ -264,7 +313,7 @@ class TemplateCreateRequest(Input):
     @field_validator("model")
     @classmethod
     def omit_empty_model(cls, model):
-        return model if model is not None and model.base_url else None
+        return model if model is not None and model.has_settings() else None
 
     @field_serializer("model", when_used="json")
     def serialize_template_model(self, model):
@@ -286,18 +335,32 @@ class TemplateCreateRequest(Input):
     def validate_name(cls, value):
         return required(value, "name")
 
+    @property
+    def is_media(self) -> bool:
+        return _media_model_allowed(self.image, self.harness_type)
+
+    # Keep template selection rules in protocol order.
+    # pylint: disable-next=too-many-branches
     @model_validator(mode="after")
     def validate_harness_selection(self):
         if self.image is not None and self.harness_type is not None:
-            if not self.image.supports_agent:
+            if not self.image.supports_web_ui:
                 raise ValueError("harness_type requires a Harness image")
-            expected = (
-                "dsh"
-                if self.image is OfficialImage.DEEPSEEK_HARNESS
-                else "openclaw"
-            )
-            if self.harness_type != expected:
+            if self.harness_type != self.image.harness_type:
                 raise ValueError("harness_type must match the selected image")
+        if self.is_media:
+            # MANAGED media templates let the platform own the
+            # instance lifetime and the model gateway.
+            if self.auto_pause_time is not None or self.max_running_timeout is not None:
+                raise ValueError(
+                    "media templates omit auto_pause_time and max_running_timeout",
+                )
+            if self.model is not None and self.model.base_url:
+                raise ValueError(
+                    "media templates use the platform model gateway; omit base_url",
+                )
+        elif self.model is not None and not self.model.base_url:
+            raise ValueError("base_url is required when configuring a model")
         return self
 
     @field_validator("auto_pause_time", "max_running_timeout", mode="before")
@@ -314,9 +377,7 @@ class TemplateUpdateRequest(Input):
     name: Optional[str] = None
     from_image: Optional[str] = Field(default=None, alias="fromImage")
     image_name: Optional[str] = Field(default=None, alias="imageName")
-    harness_type: Optional[
-        Literal["dsh", "openclaw", "codex", "hermes"]
-    ] = Field(
+    harness_type: Optional[HarnessType] = Field(
         default=None,
         alias="harnessType",
     )
@@ -333,6 +394,11 @@ class TemplateUpdateRequest(Input):
         strict=True,
     )
     description: Optional[str] = None
+    model: Optional[ModelConfig] = Field(
+        default=None,
+        alias="modelConfig",
+        validation_alias=AliasChoices("model_config", "modelConfig"),
+    )
     env_config: Optional[Dict[str, str]] = Field(
         default=None,
         alias="envConfig",
@@ -352,6 +418,24 @@ class TemplateUpdateRequest(Input):
         alias="maxRunningTimeout",
     )
 
+    @field_validator("model")
+    @classmethod
+    def omit_empty_model(cls, model):
+        return model if model is not None and model.has_settings() else None
+
+    @field_serializer("model", when_used="json")
+    def serialize_template_model(self, model):
+        if model is None:
+            return None
+        values = {
+            "modelName": model.model_id,
+            "baseUrl": model.base_url,
+            "apiKey": model.api_key,
+        }
+        return {
+            name: value for name, value in values.items() if value is not None
+        }
+
     @field_validator("auto_pause_time", "max_running_timeout", mode="before")
     @classmethod
     def validate_lifetime(cls, value, info):
@@ -369,6 +453,23 @@ class TemplateUpdateRequest(Input):
             )
         if self.name is not None:
             required(self.name, "name")
+        # Without harness_type the server keeps the template's
+        # current type and validates the model itself.
+        if self.harness_type is None:
+            return self
+        media = self.harness_type in MEDIA_HARNESS_TYPES
+        if media and (
+            self.auto_pause_time is not None or self.max_running_timeout is not None
+        ):
+            raise ValueError(
+                "media templates omit auto_pause_time and max_running_timeout",
+            )
+        if self.model is not None and media and self.model.base_url:
+            raise ValueError(
+                "media templates use the platform model gateway; omit base_url",
+            )
+        if self.model is not None and not media and not self.model.base_url:
+            raise ValueError("base_url is required when configuring a model")
         return self
 
 
@@ -440,6 +541,22 @@ class TemplateMount(Record):
     )
 
 
+class TemplateModelInfo(Record):
+    """Public model settings; ``api_key_configured`` never exposes the Key."""
+
+    model_name: Optional[str] = Field(default=None, alias="modelName")
+    base_url: Optional[str] = Field(default=None, alias="baseUrl")
+    api_key_configured: Optional[bool] = Field(
+        default=None,
+        alias="apiKeyConfigured",
+    )
+    max_tokens: Optional[int] = Field(default=None, alias="maxTokens")
+    reasoning_effort: Optional[str] = Field(
+        default=None,
+        alias="reasoningEffort",
+    )
+
+
 class TemplateInfo(Record):
     id: str = Field(
         validation_alias=AliasChoices("templateID", "templateCode", "id"),
@@ -455,6 +572,12 @@ class TemplateInfo(Record):
     from_image: Optional[str] = Field(default=None, alias="fromImage")
     image_name: Optional[str] = Field(default=None, alias="imageName")
     image_type: Optional[str] = Field(default=None, alias="imageType")
+    harness_type: Optional[str] = Field(default=None, alias="harnessType")
+    model: Optional[TemplateModelInfo] = Field(
+        default=None,
+        alias="modelConfig",
+        validation_alias=AliasChoices("model_config", "modelConfig"),
+    )
     env_config: Dict[str, str] = Field(default_factory=dict, alias="envConfig")
     mounts: List[TemplateMount] = Field(
         default_factory=list,

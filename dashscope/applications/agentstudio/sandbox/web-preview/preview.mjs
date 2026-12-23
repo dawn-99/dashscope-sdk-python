@@ -12,10 +12,11 @@ const privateHeaders = new Set([
 ]);
 
 export function createPreviewServer({
-  upstream, upstreamCookie, sandboxHeaders = {}, gatewayAuthorization, entryPath, sessionCookie, entryLocation = '/', approvePairing,
+  upstream, upstreamCookie, sandboxHeaders = {}, gatewayAuthorization, entryPath, sessionCookie, entryLocation = '/', approvePairing, media = false,
 }) {
   let entry = entryPath;
   const expectedCookie = Buffer.from(sessionCookie);
+  const sessionCookieName = sessionCookie.split('=', 1)[0] + '=';
   const transport = upstream.protocol === 'https:' ? https : http;
   const server = http.createServer(forwardHttp);
   server.on('upgrade', forwardWebSocket);
@@ -35,19 +36,42 @@ export function createPreviewServer({
     });
   }
 
-  function toUpstream(request, { inspectHandshake = false, readAvatar = false } = {}) {
+  function toUpstream(request, { inspectHandshake = false, readAvatar = false, navigation = false } = {}) {
     const headers = { ...request.headers, host: upstream.host };
     for (const name of Object.keys(headers)) {
       if (privateHeaders.has(name) || name.startsWith('x-forwarded-')) delete headers[name];
     }
     if (headers.origin) headers.origin = upstream.origin;
+    if (media) {
+      // Media applications keep their own login session; only the preview's
+      // session cookie stays local. Cookies are host-scoped, so two previews
+      // of the same application on 127.0.0.1 share them.
+      const localOrigin = 'http://' + request.headers.host;
+      const cookies = (request.headers.cookie ?? '').split(';').map(cookie => cookie.trim())
+        .filter(cookie => cookie && !cookie.startsWith(sessionCookieName));
+      if (cookies.length) headers.cookie = cookies.join('; ');
+      if (request.headers.referer?.startsWith(localOrigin + '/')) {
+        headers.referer = upstream.origin + request.headers.referer.slice(localOrigin.length);
+      }
+      // Page navigation must fetch the full document; a stale cached entry
+      // may hold FC's download headers from an earlier 304.
+      if (navigation) {
+        delete headers['if-none-match'];
+        delete headers['if-modified-since'];
+      }
+    }
     // The pairing handshake requires reading the Gateway's text frames.
     if (inspectHandshake) delete headers['sec-websocket-extensions'];
     if (upstreamCookie) headers.cookie = upstreamCookie;
     const authorization = request.headers.authorization;
-    // OpenClaw avatar requests use device credentials; the Gateway validates their identity and permissions.
-    if (gatewayAuthorization && (authorization === gatewayAuthorization
+    if (media) {
+      // Media applications keep their own login (ArcReel sends its bearer
+      // token on every API call); the proxy holds no platform credential
+      // for them, so the browser's header is the application's own.
+      if (authorization) headers.authorization = authorization;
+    } else if (gatewayAuthorization && (authorization === gatewayAuthorization
         || (readAvatar && /^Bearer +[A-Za-z0-9._~+/-]+=*$/i.test(authorization ?? '')))) {
+      // OpenClaw avatar requests use device credentials; the Gateway validates their identity and permissions.
       headers.authorization = authorization;
     }
     Object.assign(headers, sandboxHeaders);
@@ -78,14 +102,26 @@ export function createPreviewServer({
 
     const readAvatar = (request.method === 'GET' || request.method === 'HEAD')
       && /^\/avatar\/[A-Za-z0-9_-]+(?:\?|$)/.test(request.url);
-    const proxy = toUpstream(request, { readAvatar });
+    const navigation = media && request.method === 'GET'
+      && (['document', 'iframe'].includes(request.headers['sec-fetch-dest'])
+        || /text\/html/.test(request.headers['accept'] ?? ''));
+    const proxy = toUpstream(request, { readAvatar, navigation });
     proxy.on('response', remote => {
-      const headers = { ...remote.headers, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' };
-      delete headers['set-cookie'];
+      // Media pages (Toonflow) prove their origin to the application with
+      // Referer on same-origin GETs, where browsers send no Origin; `origin`
+      // still keeps the one-time entry path private.
+      const headers = {
+        ...remote.headers, 'cache-control': 'no-store', 'referrer-policy': media ? 'origin' : 'no-referrer',
+      };
+      if (!media) delete headers['set-cookie'];
+      const page = /^(text\/html|application\/xhtml\+xml)\b/i.test(headers['content-type'] ?? '');
       // FC attaches a bare attachment header to pages; keep the app's downloads with filenames.
-      if (headers['content-disposition']?.trim().toLowerCase() === 'attachment') {
+      if (headers['content-disposition']?.trim().toLowerCase() === 'attachment'
+          || (media && (page || remote.statusCode === 304))) {
         delete headers['content-disposition'];
       }
+      // A 304 without a body must not adopt FC's generic MIME type.
+      if (media && remote.statusCode === 304) delete headers['content-type'];
       if (headers.location) {
         try {
           const redirect = new URL(headers.location, upstream);
@@ -254,7 +290,7 @@ function parseFrame(bytes) {
 async function start() {
   const input = createInterface({ input: process.stdin });
   const lines = input[Symbol.asyncIterator]();
-  const { upstream: address, loginToken, sandboxHeaders, openClaw, autoPairOpenClaw } =
+  const { upstream: address, loginToken, sandboxHeaders, openClaw, autoPairOpenClaw, media, healthPath } =
     JSON.parse((await lines.next()).value);
   const approvePairing = openClaw && autoPairOpenClaw ? requestId => {
     console.log(requestId);
@@ -266,22 +302,39 @@ async function start() {
   } : undefined;
   if (!approvePairing) input.close();
   const upstream = new URL(address);
-  const loginUrl = new URL('/', upstream);
-  if (!openClaw) loginUrl.searchParams.set('token', loginToken);
-  const login = await fetch(loginUrl, {
-    headers: sandboxHeaders,
-    redirect: 'manual',
-    signal: AbortSignal.timeout(15_000),
-  });
-  const upstreamCookie = openClaw ? ''
-    : login.headers.getSetCookie().map(cookie => cookie.split(';', 1)[0]).join('; ');
-  await login.body?.cancel();
-  const ready = openClaw
-    ? login.ok && login.headers.get('content-type')?.startsWith('text/html')
-    : login.status === 303 && upstreamCookie;
+  let upstreamCookie = '';
+  let ready;
+  let status;
+  if (media) {
+    // The platform already started the application; only confirm the port
+    // answers with the application's own health endpoint.
+    const probe = await fetch(new URL(healthPath || '/', upstream), {
+      headers: sandboxHeaders,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(15_000),
+    });
+    await probe.body?.cancel();
+    status = probe.status;
+    ready = status === 200;
+  } else {
+    const loginUrl = new URL('/', upstream);
+    if (!openClaw) loginUrl.searchParams.set('token', loginToken);
+    const login = await fetch(loginUrl, {
+      headers: sandboxHeaders,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(15_000),
+    });
+    upstreamCookie = openClaw ? ''
+      : login.headers.getSetCookie().map(cookie => cookie.split(';', 1)[0]).join('; ');
+    await login.body?.cancel();
+    status = login.status;
+    ready = openClaw
+      ? login.ok && login.headers.get('content-type')?.startsWith('text/html')
+      : login.status === 303 && upstreamCookie;
+  }
   if (!ready) {
     input.close();
-    console.error('原生 Web UI 启动检查失败。HTTP ' + login.status);
+    console.error((media ? '原生 Web UI 应用端口未就绪。' : '原生 Web UI 启动检查失败。') + 'HTTP ' + status);
     process.exitCode = 1;
     return;
   }
@@ -293,7 +346,7 @@ async function start() {
   const gatewayAuthorization = openClaw ? 'Bearer ' + loginToken : undefined;
   const server = createPreviewServer({
     upstream, upstreamCookie, sandboxHeaders, gatewayAuthorization, entryPath, sessionCookie, entryLocation,
-    approvePairing,
+    approvePairing, media,
   });
   server.on('error', () => {
     input.close();
