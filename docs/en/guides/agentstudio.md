@@ -30,6 +30,8 @@ The mounted client borrows the parent’s HTTP pool. The dedicated AgentStudio e
   When several image versions exist for a type, select one with `from_image` holding the full `imageUrl`; `TemplateInfo.model.api_key_configured` tells whether a model Key is saved.
   Opening an existing instance only needs `WebUiOptions(sandbox_id=...)`; passing only the image requires `cpu_count` and `memory_mb`, because supported sizes differ per environment.
   A non-running instance is reported as an error and is never resumed or recreated. ArcReel keeps its own application login.
+- Hermes: `OfficialImage.HERMES` opens the Hermes dashboard through the same `open_web_ui` and has no hosted Agent either. The dashboard uses password login; the platform generates the password inside the instance and keeps it there. The SDK hands it to the local proxy, which signs in, so the browser never receives the password and the `preview_url` carries no credentials.
+  Create a template with `image=image`, `cpu_count` and `memory_mb`; model settings need `model_base_url` like the Harness images. Opening an existing instance again only needs `WebUiOptions(sandbox_id=...)`.
 
 | Next step | Example |
 | --- | --- |

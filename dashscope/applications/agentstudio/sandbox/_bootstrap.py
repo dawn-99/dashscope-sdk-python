@@ -21,6 +21,12 @@ _DSH_PATCH = "/home/user/.dsh/native-web-preview.json"
 _DSH_CREDENTIALS = "/home/user/.dsh/.credentials.yaml"
 _OPENCLAW_DIR = "/home/user/.openclaw/sdk-web-preview"
 _OPENCLAW_KEY = _OPENCLAW_DIR + "/model.key"
+_HERMES_DIR = "/home/user/.bailian-hermes"
+_HERMES_PASSWORD = _HERMES_DIR + "/web-password"
+# The platform's initializer owns the dashboard credentials and starts
+# the dashboard idempotently; the SDK only asks it to ensure it runs.
+_HERMES_ENSURE = ["python3", _HERMES_DIR + "/initialize.py", "--web-ui"]
+_HERMES_USERNAME = "bailian"
 
 _DSH_START = (
     r"""umask 077
@@ -161,6 +167,9 @@ class _Route:
     # Media applications are initialized by the platform at instance
     # creation; the proxy only probes their health path.
     health_path: str = ""
+    # Login form the proxy submits once to the application's own login;
+    # the browser never sees the application's session.
+    password_login: dict = field(default_factory=dict, repr=False)
 
 
 class _Bootstrap:
@@ -169,7 +178,7 @@ class _Bootstrap:
         self.connection = connection
         self.envd = _endpoint(connection.envd_url)
 
-    def _send(self, path, data, headers=None, params=None):
+    def _send(self, path, data, headers=None, params=None, method="POST"):
         headers = dict(headers or {})
         headers.update(
             {
@@ -187,7 +196,7 @@ class _Bootstrap:
         try:
             with httpx.Client(timeout=90.0, follow_redirects=False) as client:
                 with client.stream(
-                    "POST",
+                    method,
                     urljoin(self.envd, path),
                     content=data,
                     headers=headers,
@@ -248,6 +257,14 @@ class _Bootstrap:
 
     def put_json(self, path, value):
         self.put_file(path, json.dumps(value, separators=(",", ":")).encode())
+
+    def read_file(self, path):
+        return self._send(
+            "files",
+            None,
+            params={"path": path, "username": "user"},
+            method="GET",
+        )
 
     def start_dsh(self, host, fresh, model_url, model_id, model_key):
         if fresh and model_url:
@@ -558,6 +575,53 @@ def _media_route(sandbox_id, connection, image) -> "_Route":
     )
 
 
+def _hermes_password(data):
+    try:
+        value = data.decode("ascii").strip()
+    except UnicodeError:
+        raise OSError("Invalid Hermes Web UI credential") from None
+    if not re.fullmatch(r"[A-Za-z0-9_-]{16,128}", value):
+        raise OSError("Invalid Hermes Web UI credential")
+    return value
+
+
+def _hermes_route(sandbox_id, connection, image) -> "_Route":
+    # The dashboard sits behind FC port auth and Hermes' own password
+    # login. The platform's initializer stores the password inside the
+    # instance; the SDK reads it over envd and the proxy signs in with it.
+    if (
+        connection is None
+        or not connection.domain
+        or not connection.envd_access_token
+    ):
+        raise OSError("Incomplete Sandbox connection information")
+    if not connection.traffic_access_token:
+        raise OSError("Protected Sandbox returned no traffic access token")
+    port = image.web_ui_port
+    host = str(port) + "-" + sandbox_id + "." + connection.domain
+    upstream = _endpoint("https://" + host)
+    if (
+        urlsplit(upstream).netloc != host
+        or urlsplit(upstream).hostname != host
+    ):
+        raise OSError("Invalid Sandbox Web endpoint")
+    bootstrap = _Bootstrap(sandbox_id, connection)
+    if "HERMES_WEB_READY" not in bootstrap.command(_HERMES_ENSURE).splitlines():
+        raise OSError("Hermes Web UI is not initialized; recreate the Sandbox")
+    password = _hermes_password(bootstrap.read_file(_HERMES_PASSWORD))
+    # The proxy signs in instead of probing a health path, which would
+    # select its media mode.
+    return _Route(
+        upstream,
+        "",
+        {"e2b-traffic-access-token": connection.traffic_access_token},
+        False,
+        None,
+        "",
+        {"provider": "basic", "username": _HERMES_USERNAME, "password": password},
+    )
+
+
 def prepare(
     sandbox_id,
     connection,
@@ -572,6 +636,8 @@ def prepare(
 
     if image.is_media:
         return _media_route(sandbox_id, connection, image)
+    if image == OfficialImage.HERMES:
+        return _hermes_route(sandbox_id, connection, image)
     if (
         connection is None
         or not connection.domain

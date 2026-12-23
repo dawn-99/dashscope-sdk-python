@@ -30,6 +30,8 @@ description: "创建托管智能体、运行会话、消费事件、管理沙箱
   同一类型存在多个镜像版本时，用 `from_image` 指定完整的 `imageUrl`；`TemplateInfo.model.api_key_configured` 表示模板是否已配置模型 Key。
   `open_web_ui` 打开已有实例只需 `WebUiOptions(sandbox_id=...)`；只传镜像枚举时必须同时传 `cpu_count` 和 `memory_mb`，SDK 不假定各环境支持的规格。
   实例未运行时 SDK 直接报错，不会自动恢复或新建。ArcReel 保留应用自身的登录页。
+- Hermes：`OfficialImage.HERMES` 同样用 `open_web_ui` 打开 Hermes 面板，也没有托管 Agent。面板使用密码登录，密码由平台在实例内生成且只保存在实例中：SDK 读取后交给本地代理完成登录，浏览器拿不到该密码，`preview_url` 也不含凭据。
+  按模板创建时传 `image=image`、`cpu_count`、`memory_mb`；配置模型时和 Harness 一样需要 `model_base_url`。打开已有实例同样只需 `WebUiOptions(sandbox_id=...)`。
 
 | 下一步 | 示例 |
 | --- | --- |

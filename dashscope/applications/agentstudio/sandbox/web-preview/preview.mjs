@@ -290,7 +290,7 @@ function parseFrame(bytes) {
 async function start() {
   const input = createInterface({ input: process.stdin });
   const lines = input[Symbol.asyncIterator]();
-  const { upstream: address, loginToken, sandboxHeaders, openClaw, autoPairOpenClaw, media, healthPath } =
+  const { upstream: address, loginToken, sandboxHeaders, openClaw, autoPairOpenClaw, media, healthPath, passwordLogin } =
     JSON.parse((await lines.next()).value);
   const approvePairing = openClaw && autoPairOpenClaw ? requestId => {
     console.log(requestId);
@@ -316,6 +316,21 @@ async function start() {
     await probe.body?.cancel();
     status = probe.status;
     ready = status === 200;
+  } else if (passwordLogin) {
+    // The platform stored an application password inside the instance; the
+    // proxy signs in once and keeps that session to itself, so the browser
+    // never receives the application's session cookies.
+    const login = await fetch(new URL('/auth/password-login', upstream), {
+      method: 'POST',
+      headers: { ...sandboxHeaders, 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify(passwordLogin),
+      redirect: 'manual',
+      signal: AbortSignal.timeout(15_000),
+    });
+    upstreamCookie = login.headers.getSetCookie().map(cookie => cookie.split(';', 1)[0]).join('; ');
+    await login.body?.cancel();
+    status = login.status;
+    ready = status === 200 && upstreamCookie !== '';
   } else {
     const loginUrl = new URL('/', upstream);
     if (!openClaw) loginUrl.searchParams.set('token', loginToken);

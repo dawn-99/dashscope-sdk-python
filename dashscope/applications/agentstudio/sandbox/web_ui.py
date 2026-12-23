@@ -28,10 +28,10 @@ class WebUiOptions:
     Model settings apply only to a new Sandbox and never inherit the platform
     API key. ``auto_pair_openclaw`` defaults to True and approves this preview
     browser's first validated operator pairing request. ``cpu_count`` and
-    ``memory_mb`` size the temporary template of a media image
-    (ArcReel, Toonflow, ComfyUI) when no ``ready_template_id`` is given; the
-    SDK does not assume a default spec because supported sizes differ per
-    environment.
+    ``memory_mb`` size the temporary template of a platform-selected image
+    (ArcReel, Toonflow, ComfyUI, Hermes Agent) when no ``ready_template_id``
+    is given; the SDK does not assume a default spec because supported sizes
+    differ per environment.
     """
 
     sandbox_id: str = None
@@ -224,6 +224,7 @@ class _Resources:
             "autoPairOpenClaw": auto_pair,
             "media": bool(route.health_path),
             "healthPath": route.health_path,
+            "passwordLogin": route.password_login or None,
         }
         # Connection credentials travel only via stdin;
         # the temp file holds only the proxy source.
@@ -380,7 +381,7 @@ def _create_template(resources, transport, image, options):
     from .models import ModelConfig, TemplateCreateRequest
     from .agents import AgentsClient
 
-    if image.is_media:
+    if image.is_server_selected:
         compute = {"cpu_count": options.cpu_count, "memory_mb": options.memory_mb}
     else:
         compute = AgentsClient(transport).template_config().default_compute
@@ -437,13 +438,15 @@ def open_web_ui(sandboxes, transport, image, options=None):
         template_id = options.ready_template_id
         sandbox_id = options.sandbox_id
         fresh = sandbox_id is None
-        media = image.is_media
+        # Platform-selected images are initialized during creation and
+        # protected by FC port auth.
+        protected = image.is_server_selected
         if fresh:
             if template_id is None:
-                if media and options.cpu_count is None:
+                if protected and options.cpu_count is None:
                     raise ValueError(
                         "cpu_count and memory_mb are required to create a "
-                        "temporary media template; otherwise pass ready_template_id",
+                        "temporary template; otherwise pass ready_template_id",
                     )
                 template_id = _create_template(
                     resources,
@@ -451,8 +454,8 @@ def open_web_ui(sandboxes, transport, image, options=None):
                     image,
                     options,
                 )
-            create_request = {"timeout": 3600} if not media else {}
-            # Media instances are initialized during creation (up to
+            create_request = {} if protected else {"timeout": 3600}
+            # Initialization runs during creation (up to
             # startupTimeoutSeconds + FC overhead); widen this one call.
             resources.sandbox = sandboxes.create(
                 SandboxCreateRequest(
@@ -463,7 +466,7 @@ def open_web_ui(sandboxes, transport, image, options=None):
                 ),
                 **(
                     {"timeout": max(transport.timeout, 300)}
-                    if media
+                    if protected
                     else {}
                 ),
             )
@@ -471,7 +474,7 @@ def open_web_ui(sandboxes, transport, image, options=None):
         connected = sandboxes.connect(sandbox_id)
         if not fresh and template_id and template_id != connected.template_id:
             raise ValueError("Sandbox does not belong to ready_template_id")
-        if media:
+        if protected:
             # The platform never resumes a paused instance here; report
             # instead of returning a link that cannot open.
             if connected.state != "running":

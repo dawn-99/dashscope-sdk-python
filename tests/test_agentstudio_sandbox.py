@@ -72,7 +72,7 @@ def _response(request, routes):
 
 @pytest.mark.parametrize(
     "image",
-    [image for image in OfficialImage if not image.is_media],
+    [image for image in OfficialImage if not image.is_server_selected],
 )
 def test_official_template_resolves_current_catalogue(image):
     requests = []
@@ -115,9 +115,14 @@ def test_official_template_resolves_current_catalogue(image):
 
 @pytest.mark.parametrize(
     "image",
-    [OfficialImage.ARCREEL, OfficialImage.TOONFLOW, OfficialImage.COMFYUI],
+    [
+        OfficialImage.ARCREEL,
+        OfficialImage.TOONFLOW,
+        OfficialImage.COMFYUI,
+        OfficialImage.HERMES,
+    ],
 )
-def test_media_template_skips_catalogue_and_submits_harness_type(image):
+def test_server_selected_template_skips_catalogue_and_submits_harness_type(image):
     requests = []
 
     def handle(request):
@@ -143,6 +148,7 @@ def test_media_template_skips_catalogue_and_submits_harness_type(image):
                 cpu_count=2,
                 memory_mb=4096,
                 model_config=ModelConfig(
+                    base_url="https://m.test" if image.is_hermes else None,
                     model_id="qwen4-max",
                     api_key="model-key",
                 ),
@@ -154,6 +160,7 @@ def test_media_template_skips_catalogue_and_submits_harness_type(image):
     assert body["harnessType"] == image.value
     assert body["modelConfig"] == {
         "modelName": "qwen4-max",
+        **({"baseUrl": "https://m.test"} if image.is_hermes else {}),
         "apiKey": "model-key",
     }
     assert "fromImage" not in body

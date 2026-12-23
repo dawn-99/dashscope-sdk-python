@@ -36,9 +36,9 @@ def _creation_fields(request: TemplateCreateRequest, resolved) -> dict:
     fields = request.to_dict()
     if request.image is None:
         return fields
-    if request.image.is_media:
-        # Media images are selected server-side by harnessType; the
-        # legacy catalog lookup only knows the five original images.
+    if request.image.is_server_selected:
+        # The platform selects these images by harnessType; the legacy
+        # catalog lookup only knows the original Harness images.
         fields["harnessType"] = request.image.harness_type
         fields["imageType"] = "MANAGED"
         return fields
@@ -66,7 +66,7 @@ def _creation_fields(request: TemplateCreateRequest, resolved) -> dict:
 
 
 def _resolve_image(http, request: TemplateCreateRequest):
-    if request.image is None or request.image.is_media:
+    if request.image is None or request.image.is_server_selected:
         return None
     # Resolve the official catalog first to avoid creating the
     # wrong template under multiple versions or a broken catalog.
@@ -201,7 +201,7 @@ class AsyncTemplatesClient:
     async def create(self, request: TemplateCreateRequest) -> TemplateInfo:
         resolved = (
             None
-            if request.image is None or request.image.is_media
+            if request.image is None or request.image.is_server_selected
             else await self._http.request(
                 "GET",
                 SANDBOX + "/images/" + request.image.image_name,

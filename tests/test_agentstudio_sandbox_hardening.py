@@ -1515,6 +1515,7 @@ def _preview_route(openclaw=False):
         openclaw=openclaw,
         bootstrap=None,
         health_path="",
+        password_login={},
     )
 
 
@@ -2524,6 +2525,16 @@ def test_official_image_media_capabilities():
         # Media images have no hosted Agent.
         with pytest.raises(ValueError, match="no Harness Agent"):
             LaunchRequest(image=image)
+    hermes = OfficialImage.HERMES
+    assert hermes.is_hermes and hermes.is_server_selected
+    assert hermes.supports_web_ui
+    assert not hermes.supports_agent
+    assert not hermes.is_media
+    assert hermes.harness_type == "hermes"
+    assert hermes.web_ui_port == 9119
+    assert hermes.health_path == "/api/status"
+    with pytest.raises(ValueError, match="no Harness Agent"):
+        LaunchRequest(image=hermes)
     assert OfficialImage.DEEPSEEK_HARNESS.harness_type == "dsh"
     assert OfficialImage.OPENCLAW.harness_type == "openclaw"
     assert OfficialImage.DEEPSEEK_HARNESS.supports_web_ui
@@ -2649,6 +2660,61 @@ def test_template_create_media_wire_fields_and_rules():
         )
 
 
+def test_template_create_hermes_wire_fields_and_rules():
+    # Like the Harness Agent images, Hermes keeps the model gateway URL.
+    with pytest.raises(ValueError, match="base_url is required"):
+        TemplateCreateRequest(
+            name="t",
+            image=OfficialImage.HERMES,
+            cpu_count=2,
+            memory_mb=4096,
+            model_config=ModelConfig(model_id="qwen4-max", api_key="k"),
+        )
+    with pytest.raises(ValueError, match="must match"):
+        TemplateCreateRequest(
+            name="t",
+            image=OfficialImage.HERMES,
+            harness_type="dsh",
+            cpu_count=2,
+            memory_mb=4096,
+        )
+    request = TemplateCreateRequest(
+        name="hermes-demo",
+        image=OfficialImage.HERMES,
+        cpu_count=2,
+        memory_mb=4096,
+        model_config=ModelConfig(
+            base_url="https://m.test",
+            model_id="qwen4-max",
+            api_key="model-key",
+        ),
+    )
+    bodies = []
+
+    def handle(request):
+        key = (request.method, request.url.path.removeprefix(PREFIX))
+        assert key == ("POST", "/sandbox/v3/templates"), key
+        bodies.append(json.loads(request.content))
+        return httpx.Response(
+            202,
+            json={"templateID": "tpl-hermes", "buildID": "build-1"},
+        )
+
+    with _sandbox(handle) as client:
+        template = client.templates.create(request)
+    assert template.id == "tpl-hermes"
+    body = bodies[0]
+    assert body["imageType"] == "MANAGED"
+    assert body["harnessType"] == "hermes"
+    assert body["modelConfig"] == {
+        "modelName": "qwen4-max",
+        "baseUrl": "https://m.test",
+        "apiKey": "model-key",
+    }
+    for field in ("image", "fromImage", "imageName", "autoPauseTime"):
+        assert field not in body
+
+
 def test_template_update_media_model_rules():
     update = TemplateUpdateRequest(
         harness_type="comfyui",
@@ -2685,7 +2751,24 @@ def _media_route(image):
         openclaw=False,
         bootstrap=None,
         health_path=image.health_path,
+        password_login={},
     )
+
+
+HERMES_LOGIN = {
+    "provider": "basic",
+    "username": "bailian",
+    "password": "unit-password-0123456789",
+}
+
+
+def _hermes_route():
+    # The proxy signs in instead of probing a health path, so the route
+    # carries no health path even though the image defines one.
+    route = _media_route(OfficialImage.HERMES)
+    route.health_path = ""
+    route.password_login = dict(HERMES_LOGIN)
+    return route
 
 
 class _CapturedStdin(io.BytesIO):
@@ -2767,6 +2850,104 @@ def test_media_proxy_settings_carry_health_path(monkeypatch):
         harness.close()
 
 
+def test_prepare_builds_hermes_route(monkeypatch):
+    seen = {}
+
+    class FakeBootstrap:
+        def __init__(self, sandbox_id, connection):
+            seen["sandbox_id"] = sandbox_id
+
+        def command(self, argv):
+            seen["ensure"] = argv
+            return "HERMES_WEB_READY\n"
+
+        def read_file(self, path):
+            seen["password_path"] = path
+            return b"unit-password-0123456789\n"
+
+    monkeypatch.setattr(_bootstrap, "_Bootstrap", FakeBootstrap)
+    route = _bootstrap.prepare("sbx-unit", _connection(), OfficialImage.HERMES, True)
+    assert seen["sandbox_id"] == "sbx-unit"
+    # The SDK only ensures the dashboard runs; the platform's initializer
+    # keeps the password inside the instance.
+    assert seen["ensure"] == [
+        "python3",
+        "/home/user/.bailian-hermes/initialize.py",
+        "--web-ui",
+    ]
+    assert seen["password_path"] == "/home/user/.bailian-hermes/web-password"
+    assert route.upstream == "https://9119-sbx-unit.sbx.test/"
+    assert route.login_token == ""
+    assert route.headers == {"e2b-traffic-access-token": "traffic-tok"}
+    assert route.openclaw is False
+    assert route.bootstrap is None
+    assert route.health_path == ""
+    assert route.password_login == {
+        "provider": "basic",
+        "username": "bailian",
+        "password": "unit-password-0123456789",
+    }
+    assert "unit-password" not in repr(route)
+
+    def bootstrap(output, password):
+        class Variant(FakeBootstrap):
+            def command(self, argv):
+                return output
+
+            def read_file(self, path):
+                return password
+
+        return Variant
+
+    for output, password, message in (
+        ("BAILIAN_HERMES_READY\n", b"unit-password-0123456789\n", "not initialized"),
+        ("HERMES_WEB_READY\n", b"short\n", "Invalid Hermes Web UI credential"),
+        (
+            "HERMES_WEB_READY\n",
+            b"has spaces in it and is long enough\n",
+            "Invalid Hermes Web UI credential",
+        ),
+        (
+            "HERMES_WEB_READY\n",
+            "口令口令口令口令口令口令口令口令\n".encode(),
+            "Invalid Hermes Web UI credential",
+        ),
+    ):
+        monkeypatch.setattr(_bootstrap, "_Bootstrap", bootstrap(output, password))
+        with pytest.raises(OSError, match=message):
+            _bootstrap.prepare("sbx-unit", _connection(), OfficialImage.HERMES, True)
+    with pytest.raises(OSError, match="no traffic access token"):
+        _bootstrap.prepare(
+            "sbx-unit",
+            _connection(traffic_access_token=None),
+            OfficialImage.HERMES,
+            True,
+        )
+    with pytest.raises(OSError, match="Incomplete"):
+        _bootstrap.prepare("sbx-unit", None, OfficialImage.HERMES, True)
+
+
+def test_hermes_proxy_settings_carry_password_login(monkeypatch):
+    proxy = _FakeProxy
+    monkeypatch.setattr(web_ui_module.subprocess, "Popen", proxy)
+    resources = web_ui_module._Resources(Mock(), Mock())
+    resources.start_proxy(_hermes_route(), False)
+    try:
+        settings = json.loads(resources.proxy.stdin.getvalue())
+        assert settings["media"] is False
+        assert settings["healthPath"] == ""
+        assert settings["loginToken"] == ""
+        assert settings["openClaw"] is False
+        assert settings["sandboxHeaders"] == {"e2b-traffic-access-token": "traffic-tok"}
+        assert settings["passwordLogin"] == HERMES_LOGIN
+    finally:
+        resources.close()
+
+
+def _server_selected_route(image):
+    return _hermes_route() if image.is_hermes else _media_route(image)
+
+
 def test_open_web_ui_media_reuses_running_sandbox_without_agent_setup(monkeypatch):
     seen = {}
 
@@ -2794,10 +2975,45 @@ def test_open_web_ui_media_reuses_running_sandbox_without_agent_setup(monkeypatc
     assert calls == [("POST", "/sandbox/sandboxes/sbx-unit/connect")]
 
 
-def test_open_web_ui_media_rejects_paused_or_tokenless_sandbox(monkeypatch):
+def test_open_web_ui_hermes_reuses_running_sandbox_without_agent_setup(
+    monkeypatch,
+):
+    seen = {}
+
+    def start_proxy(self, route, auto_pair):
+        seen["route"] = route
+        seen["auto_pair"] = auto_pair
+        return "http://127.0.0.1:4321/__preview/unit"
+
+    _patch_preview(monkeypatch, _hermes_route(), start_proxy)
+    calls = []
+    routes = {("POST", "/sandbox/sandboxes/sbx-unit/connect"): CONNECTED}
+    with _sandbox(_router(routes, calls)) as client:
+        create = Mock(wraps=client.templates.create)
+        monkeypatch.setattr(client.templates, "create", create)
+        preview = client.sandboxes.open_web_ui(
+            OfficialImage.HERMES,
+            WebUiOptions(sandbox_id="sbx-unit"),
+        )
+        assert preview.sandbox_id == "sbx-unit"
+        assert preview.template_id == "tpl-unit"
+        assert seen["route"].upstream == "https://9119-sbx-unit.sbx.test/"
+        assert seen["route"].password_login == HERMES_LOGIN
+        assert seen["route"].health_path == ""
+        assert seen["auto_pair"] is False
+        create.assert_not_called()
+        preview.close()
+    assert calls == [("POST", "/sandbox/sandboxes/sbx-unit/connect")]
+
+
+@pytest.mark.parametrize(
+    "image",
+    [OfficialImage.ARCREEL, OfficialImage.COMFYUI, OfficialImage.HERMES],
+)
+def test_open_web_ui_media_rejects_paused_or_tokenless_sandbox(monkeypatch, image):
     _patch_preview(
         monkeypatch,
-        _media_route(OfficialImage.COMFYUI),
+        _server_selected_route(image),
         lambda self, route, auto_pair: "http://127.0.0.1:4321/__preview/u",
     )
     paused = dict(CONNECTED, state="paused")
@@ -2805,21 +3021,26 @@ def test_open_web_ui_media_rejects_paused_or_tokenless_sandbox(monkeypatch):
     with _sandbox(_router({connect: paused})) as client:
         with pytest.raises(ValueError, match="not running"):
             client.sandboxes.open_web_ui(
-                OfficialImage.COMFYUI,
+                image,
                 WebUiOptions(sandbox_id="sbx-unit"),
             )
     tokenless = {k: v for k, v in CONNECTED.items() if k != "trafficAccessToken"}
     with _sandbox(_router({connect: tokenless})) as client:
         with pytest.raises(SandboxAPIError, match="traffic access token"):
             client.sandboxes.open_web_ui(
-                OfficialImage.COMFYUI,
+                image,
                 WebUiOptions(sandbox_id="sbx-unit"),
             )
 
 
 @pytest.mark.parametrize(
     "image",
-    [OfficialImage.ARCREEL, OfficialImage.TOONFLOW, OfficialImage.COMFYUI],
+    [
+        OfficialImage.ARCREEL,
+        OfficialImage.TOONFLOW,
+        OfficialImage.COMFYUI,
+        OfficialImage.HERMES,
+    ],
 )
 def test_open_web_ui_media_ready_template_creates_instance_without_timeout(
     monkeypatch,
@@ -2831,7 +3052,7 @@ def test_open_web_ui_media_ready_template_creates_instance_without_timeout(
         seen["route"] = route
         return "http://127.0.0.1:4321/__preview/unit"
 
-    _patch_preview(monkeypatch, _media_route(image), start_proxy)
+    _patch_preview(monkeypatch, _server_selected_route(image), start_proxy)
     calls = []
     routes = {
         ("POST", "/sandbox/sandboxes"): INSTANCE,
@@ -2849,7 +3070,9 @@ def test_open_web_ui_media_ready_template_creates_instance_without_timeout(
             WebUiOptions(ready_template_id="tpl-ready"),
         )
         assert preview.template_id == "tpl-ready"
-        assert seen["route"].health_path == image.health_path
+        assert seen["route"].health_path == (
+            "" if image.is_hermes else image.health_path
+        )
         assert seen["route"].upstream == (
             "https://%d-sbx-unit.sbx.test/" % image.web_ui_port
         )
@@ -2941,6 +3164,74 @@ def test_open_web_ui_media_enum_only_requires_spec(monkeypatch):
             client.sandboxes.open_web_ui(OfficialImage.COMFYUI)
 
 
+def test_open_web_ui_hermes_enum_only_creates_temp_template_with_given_spec(
+    monkeypatch,
+):
+    bodies = {}
+    _patch_preview(
+        monkeypatch,
+        _hermes_route(),
+        lambda self, route, auto_pair: "http://127.0.0.1:4321/__preview/unit",
+    )
+    calls = []
+
+    def handle(request):
+        key = (request.method, request.url.path.removeprefix(PREFIX))
+        calls.append(key)
+        if key == ("POST", "/sandbox/v3/templates"):
+            bodies["template"] = json.loads(request.content)
+            return httpx.Response(
+                202,
+                json={"templateID": "tpl-temp", "buildID": "build-temp"},
+            )
+        routes = {
+            ("GET", "/sandbox/templates/tpl-temp/builds/build-temp/status"): {
+                "status": "READY",
+            },
+            ("POST", "/sandbox/sandboxes"): INSTANCE,
+            ("POST", "/sandbox/sandboxes/sbx-unit/connect"): dict(
+                CONNECTED,
+                templateID="tpl-temp",
+            ),
+            ("DELETE", "/sandbox/sandboxes/sbx-unit"): None,
+            ("DELETE", "/sandbox/templates/tpl-temp"): None,
+        }
+        assert key in routes, key
+        value = routes[key]
+        return (
+            httpx.Response(204)
+            if value is None
+            else httpx.Response(200, json=value)
+        )
+
+    with _sandbox(_router({})) as client:
+        with pytest.raises(ValueError, match="cpu_count and memory_mb"):
+            client.sandboxes.open_web_ui(OfficialImage.HERMES)
+    # Hermes keeps the model gateway URL like the Harness Agent images.
+    with pytest.raises(ValueError, match="model_base_url is required"):
+        web_ui_module._validate(
+            OfficialImage.HERMES,
+            WebUiOptions(cpu_count=4, memory_mb=8192, model_id="qwen4-max"),
+        )
+    with _sandbox(handle) as client:
+        preview = client.sandboxes.open_web_ui(
+            OfficialImage.HERMES,
+            WebUiOptions(cpu_count=4, memory_mb=8192),
+        )
+        assert preview.template_id == "tpl-temp"
+        preview.close()
+    body = bodies["template"]
+    assert body["imageType"] == "MANAGED"
+    assert body["harnessType"] == "hermes"
+    assert body["cpuCount"] == 4
+    assert body["memoryMB"] == 8192
+    assert "modelConfig" not in body
+    assert "fromImage" not in body
+    assert ("DELETE", "/sandbox/sandboxes/sbx-unit") in calls
+    assert ("DELETE", "/sandbox/templates/tpl-temp") in calls
+    assert not any("images" in call[1] for call in calls)
+
+
 def test_web_ui_media_option_rules():
     with pytest.raises(ValueError, match="does not support"):
         web_ui_module._validate(OfficialImage.BROWSER, WebUiOptions())
@@ -2972,9 +3263,30 @@ def test_web_ui_media_option_rules():
     )
     assert validated.model_id == "qwen4-max"
     assert validated.model_base_url is None
+    # Hermes follows the Harness Agent model rules.
+    validated = web_ui_module._validate(
+        OfficialImage.HERMES,
+        WebUiOptions(
+            cpu_count=2,
+            memory_mb=4096,
+            model_base_url="https://m.test",
+            model_id="qwen4-max",
+        ),
+    )
+    assert validated.model_base_url == "https://m.test"
+    with pytest.raises(ValueError, match="only be used when creating a template"):
+        web_ui_module._validate(
+            OfficialImage.HERMES,
+            WebUiOptions(sandbox_id="sbx-unit", cpu_count=2, memory_mb=4096),
+        )
     # Harness Agent images still need the gateway URL for model settings.
     with pytest.raises(ValueError, match="model_base_url is required"):
         web_ui_module._validate(
             OfficialImage.DEEPSEEK_HARNESS,
+            WebUiOptions(model_id="qwen"),
+        )
+    with pytest.raises(ValueError, match="model_base_url is required"):
+        web_ui_module._validate(
+            OfficialImage.HERMES,
             WebUiOptions(model_id="qwen"),
         )

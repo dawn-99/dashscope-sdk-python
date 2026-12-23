@@ -88,6 +88,10 @@ _MEDIA_WEB_UI = {
     "toonflow": (3000, "/"),
     "comfyui": (8188, "/system_stats"),
 }
+# Hermes' dashboard has its own password login; the SDK signs in with a
+# password the platform stores inside the instance.
+_HERMES_WEB_UI = (9119, "/api/status")
+_WEB_UI = {**_MEDIA_WEB_UI, "hermes": _HERMES_WEB_UI}
 
 
 class OfficialImage(str, Enum):
@@ -99,6 +103,7 @@ class OfficialImage(str, Enum):
     ARCREEL = "arcreel"
     TOONFLOW = "toonflow"
     COMFYUI = "comfyui"
+    HERMES = "hermes"
 
     @property
     def image_name(self) -> str:
@@ -107,6 +112,16 @@ class OfficialImage(str, Enum):
     @property
     def is_media(self) -> bool:
         return self.value in _MEDIA_WEB_UI
+
+    @property
+    def is_hermes(self) -> bool:
+        return self is self.HERMES
+
+    @property
+    def is_server_selected(self) -> bool:
+        # MANAGED images the platform picks by harnessType; the SDK
+        # submits no image URL and never resolves them in the catalog.
+        return self.is_media or self.is_hermes
 
     @property
     def harness_type(self) -> Optional[str]:
@@ -120,15 +135,15 @@ class OfficialImage(str, Enum):
 
     @property
     def supports_web_ui(self) -> bool:
-        return self.supports_agent or self.is_media
+        return self.supports_agent or self.is_media or self.is_hermes
 
     @property
     def web_ui_port(self) -> Optional[int]:
-        return _MEDIA_WEB_UI[self.value][0] if self.is_media else None
+        return _WEB_UI[self.value][0] if self.value in _WEB_UI else None
 
     @property
     def health_path(self) -> Optional[str]:
-        return _MEDIA_WEB_UI[self.value][1] if self.is_media else None
+        return _WEB_UI[self.value][1] if self.value in _WEB_UI else None
 
 
 def _media_model_allowed(image, harness_type) -> bool:
